@@ -1408,6 +1408,8 @@ const fresh = () => ({
   // {"YYYY-MM-DD": {morning:"", evening:""}}
   workFinished: false,
   // чи зафіксовано завершення роботи сьогодні
+  rhythm: {},
+  // щоденний опитувальник ритмів: {name:[], plans, start, energy, circ:[], hobby, note, pageId}
   sprintConstants: [],
   isDayOff: false,
   dayOffType: null,
@@ -1838,6 +1840,7 @@ function App() {
   const NOTION_PROJECTS_DB = "ae29886e09414372bd4217e0cfbc22d9";
   const [notionQSending, setNotionQSending] = useState({}); // {questId: "sending"|"done"|"error"}
   const [eveningNotionState, setEveningNotionState] = useState("idle"); // "idle"|"sending"|"done"|"error"
+  const [rhythmState, setRhythmState] = useState("idle"); // "idle"|"sending"|"done"|"error" — Щоденник жизненных ритмов
   const [showTodoist, setShowTodoist] = useState(false);
   const [showNotion, setShowNotion] = useState(false);
   const [notionToken, setNotionToken] = useState("");
@@ -2373,6 +2376,7 @@ function App() {
             morningReflection: "",
             eveningReflection: "",
             workFinished: false,
+            rhythm: {},
             questsCancelledToday: 0,
             carriedToTomorrow: [],
             // Скинути виконання мовних сесій (але зберегти блоки і history)
@@ -4149,6 +4153,130 @@ function App() {
     }
     return null;
   };
+  // ── ЩОДЕННИК ЖИТТЄВИХ РИТМІВ (Notion: "Мои жизненные ритмы") ─────────────
+  const RHYTHM_DS_ID = "42bbf110-3591-81ae-bd8c-000b6f2eae5a";
+  const RHYTHM_DB_ID = "42bbf110359181a999cdd9b01ad07c33";
+  const RH_YN = [["Да", "Так"], ["Частично", "Частково"], ["Нет", "Ні"]];
+  const RH_QUESTIONS = [
+    { k: "plans", prop: "Новые планы", t: "Хотілось будувати плани чи починати нове?" },
+    { k: "start", prop: "Начало дел", t: "Виходило починати справи без довгих вмовлянь себе?" },
+    { k: "energy", prop: "Силы на быт", t: "Вистачало сил на звичайні побутові справи?" },
+    { k: "hobby", prop: "Интерес к увлечениям", t: "Хотілось займатись улюбленими справами?" }
+  ];
+  const RH_CIRC = [["Рабочая смена", "Робоча зміна"], ["Болезнь", "Хвороба"], ["Сильный стресс", "Сильний стрес"], ["Недосып", "Недосип"], ["Гиперфокус", "Гіперфокус"]];
+  const RH_NAMES = [["Хочется спрятаться под одеялом.", "Сховатись під ковдру"], ["День вдохновения.", "День натхнення"], ["Работа на автопилоте.", "Робота на автопілоті"], ["День черепашки.", "День черепашки"], ["Спокойный день.", "Спокійний день"], ["Хочу всё и сразу.", "Хочу все й одразу"]];
+  const rhythmData = () => g.rhythm || {};
+  const rhythmHasData = () => {
+    const r = rhythmData();
+    return !!(r.plans || r.start || r.energy || r.hobby || (r.circ && r.circ.length) || (r.name && r.name.length) || (r.note && r.note.trim()));
+  };
+  const setRhythm = patch => {
+    upd(p => ({ ...p, rhythm: { ...(p.rhythm || {}), ...patch } }));
+    if (rhythmState !== "idle") setRhythmState("idle");
+  };
+  const toggleRhythmMulti = (key, val) => {
+    const cur = rhythmData()[key] || [];
+    setRhythm({ [key]: cur.includes(val) ? cur.filter(x => x !== val) : cur.concat([val]) });
+  };
+  const saveRhythmToNotion = async () => {
+    const token = g.notion?.token || notionToken;
+    if (!token) { toast_("Спочатку підключи Notion", "#e05555"); return false; }
+    const r = rhythmData();
+    if (!rhythmHasData()) return false;
+    setRhythmState("sending");
+    const now = new Date();
+    const months = ["січня", "лютого", "березня", "квітня", "травня", "червня", "липня", "серпня", "вересня", "жовтня", "листопада", "грудня"];
+    const pad = n => (n < 10 ? "0" : "") + n;
+    const dateStr = now.getFullYear() + "-" + pad(now.getMonth() + 1) + "-" + pad(now.getDate());
+    const props = {
+      "День": { title: [{ text: { content: now.getDate() + " " + months[now.getMonth()] } }] },
+      "Дата": { date: { start: dateStr } }
+    };
+    // Порожні відповіді НЕ надсилаємо: пропуск не вважається відповіддю «Нет»
+    RH_QUESTIONS.forEach(q => { if (r[q.k]) props[q.prop] = { select: { name: r[q.k] } }; });
+    props["Обстоятельства"] = { multi_select: (r.circ || []).map(n => ({ name: n })) };
+    props["Как бы ты назвала сегодняшний день?"] = { multi_select: (r.name || []).map(n => ({ name: n })) };
+    props["Заметка"] = { rich_text: (r.note || "").trim() ? [{ text: { content: r.note.trim() } }] : [] };
+    try {
+      let res;
+      if (r.pageId && r.pageDate === dateStr) {
+        // уже є запис за сьогодні — оновлюємо, а не дублюємо (одна запис на день)
+        const upProps = { ...props };
+        delete upProps["День"]; delete upProps["Дата"];
+        res = await notionFetch("/pages/" + r.pageId, token, "PATCH", { properties: upProps });
+      } else {
+        res = await notionFetch("/pages", token, "POST", { parent: { type: "data_source_id", data_source_id: RHYTHM_DS_ID }, properties: props });
+        if (!res?.id && res?.status === 400) {
+          res = await notionFetch("/pages", token, "POST", { parent: { database_id: RHYTHM_DB_ID }, properties: props });
+        }
+      }
+      if (res?.id) {
+        upd(p => ({ ...p, rhythm: { ...(p.rhythm || {}), pageId: res.id, pageDate: dateStr } }));
+        setRhythmState("done");
+        toast_("🌊 Ритми дня збережено в Notion", "#4ab870");
+        return true;
+      }
+      const err = res?.message || res?.code || JSON.stringify(res || {}).slice(0, 200) || "невідома помилка";
+      toast_("Notion ритми: " + (res?.status ? "[" + res.status + "] " : "") + err, "#e05555");
+      setRhythmState("error");
+      return false;
+    } catch (e) {
+      toast_("Notion: " + e.message, "#e05555");
+      setRhythmState("error");
+      return false;
+    }
+  };
+  const renderRhythmCard = () => {
+    const r = rhythmData();
+    const h = React.createElement;
+    const chip = (active, color) => ({
+      flex: "0 0 auto", fontSize: 12, padding: "6px 11px", borderRadius: 14, cursor: "pointer",
+      background: active ? "rgba(" + color + ",0.18)" : "rgba(255,255,255,0.04)",
+      border: "1px solid " + (active ? "rgba(" + color + ",0.55)" : "#252a35"),
+      color: active ? "#f0ece4" : "#999"
+    });
+    const label = { fontSize: 12, color: "#bbb", marginBottom: 6, marginTop: 12, lineHeight: 1.35 };
+    const row = { display: "flex", flexWrap: "wrap", gap: 6 };
+    const answered = RH_QUESTIONS.filter(q => r[q.k]).length;
+    const btnState = rhythmState;
+    return h("div", {
+      key: "rhythm-card",
+      style: { background: "rgba(90,150,220,0.05)", border: "1px solid rgba(90,150,220,0.22)", borderRadius: 12, padding: "12px 14px", marginBottom: 14 }
+    },
+      h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "baseline" } },
+        h("div", { style: { fontSize: 11, color: "#7fb0e8", fontFamily: "monospace", textTransform: "uppercase", letterSpacing: "0.08em" } }, "🌊 Ритми дня"),
+        h("div", { style: { fontSize: 11, color: "#666" } }, "по бажанню · " + answered + "/4")),
+      h("div", { style: { fontSize: 11, color: "#666", marginTop: 4 } }, "Пропущене не рахується як «Ні». Можна відповісти на частину."),
+      h("div", { style: label }, "Яким був би цей день одним реченням?"),
+      h("div", { style: row }, RH_NAMES.map(n => h("button", { key: n[0], onClick: () => toggleRhythmMulti("name", n[0]), style: chip((r.name || []).includes(n[0]), "90,150,220") }, n[1]))),
+      RH_QUESTIONS.slice(0, 3).map(q => h("div", { key: q.k },
+        h("div", { style: label }, q.t),
+        h("div", { style: row }, RH_YN.map(o => h("button", { key: o[0], onClick: () => setRhythm({ [q.k]: r[q.k] === o[0] ? null : o[0] }), style: chip(r[q.k] === o[0], "90,150,220") }, o[1]))))),
+      h("div", { style: label }, "Що могло вплинути на стан сьогодні?"),
+      h("div", { style: row }, RH_CIRC.map(c => h("button", { key: c[0], onClick: () => toggleRhythmMulti("circ", c[0]), style: chip((r.circ || []).includes(c[0]), "224,165,85") }, c[1]))),
+      h("div", null,
+        h("div", { style: label }, RH_QUESTIONS[3].t),
+        h("div", { style: row }, RH_YN.map(o => h("button", { key: o[0], onClick: () => setRhythm({ hobby: r.hobby === o[0] ? null : o[0] }), style: chip(r.hobby === o[0], "90,150,220") }, o[1])))),
+      h("div", { style: label }, "Що ще цікавого помітила за собою?"),
+      h("textarea", {
+        value: r.note || "", rows: 2, placeholder: "Необовʼязково...",
+        onChange: e => setRhythm({ note: e.target.value }),
+        style: { width: "100%", background: "rgba(255,255,255,0.04)", border: "1px solid #252a35", borderRadius: 8, padding: "8px 10px", color: "#f0ece4", fontSize: 13, resize: "none", boxSizing: "border-box" }
+      }),
+      h("button", {
+        disabled: !rhythmHasData() || btnState === "sending",
+        onClick: () => saveRhythmToNotion(),
+        style: {
+          width: "100%", marginTop: 10, padding: "9px", borderRadius: 8, fontSize: 12, fontWeight: 600,
+          cursor: rhythmHasData() ? "pointer" : "not-allowed",
+          background: btnState === "done" ? "rgba(74,184,112,0.1)" : btnState === "error" ? "rgba(224,85,85,0.1)" : "rgba(90,150,220,0.1)",
+          border: "1px solid " + (btnState === "done" ? "rgba(74,184,112,0.35)" : btnState === "error" ? "rgba(224,85,85,0.35)" : "rgba(90,150,220,0.3)"),
+          color: btnState === "done" ? "#4ab870" : btnState === "error" ? "#e05555" : rhythmHasData() ? "#7fb0e8" : "#444"
+        }
+      }, btnState === "sending" ? "⏳ Зберігаю..." : btnState === "done" ? "✅ Збережено в Notion" : btnState === "error" ? "✗ Помилка, спробуй ще" : !(g.notion?.token || notionToken) ? "⬛ Спочатку підключи Notion" : "🌊 Зберегти в щоденник ритмів")
+    );
+  };
+
   const saveEveningToNotion = async eveningText => {
     const token = g.notion?.token || notionToken;
     if (!token || !eveningText?.trim()) return false;
@@ -11650,7 +11778,7 @@ function App() {
           whiteSpace: "nowrap"
         }
       }, "↩ на сьогодні"));
-    }))), (() => {
+    }))), renderRhythmCard(), (() => {
       const tomorrowReady = !!(g.tomorrowDayType && (g.tomorrowActivity || "").trim());
       return !wf ? /*#__PURE__*/React.createElement(React.Fragment, null, !tomorrowReady && /*#__PURE__*/React.createElement("div", {
         style: {
@@ -11689,6 +11817,7 @@ function App() {
           }
           // Зберегти вечірні нотатки в Notion Events (якщо ще не збережено кнопкою вище)
           if (g.eveningReflection?.trim() && eveningNotionState !== "done") saveEveningToNotion(g.eveningReflection);
+          if (rhythmHasData() && rhythmState !== "done") saveRhythmToNotion();
           const tomorrow = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
           const hasTomorrow = PROJECTS.some(p => g.projects[p.id]?.weeks.some(w => w.quests.some(q => !q.done && q.dueDate === tomorrow)));
           if (hasTomorrow) setTimeout(() => setShowTomorrowTasksAlert(true), 1000);
