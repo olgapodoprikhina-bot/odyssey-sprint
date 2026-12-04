@@ -1838,6 +1838,7 @@ function App() {
     evening: ""
   });
   const NOTION_PROJECTS_DB = "ae29886e09414372bd4217e0cfbc22d9";
+  const NOTION_PROJECTS_DS = "d6493bee-c393-4f19-829d-5ae799c7b77d"; // data source бази "Проекты"
   const [notionQSending, setNotionQSending] = useState({}); // {questId: "sending"|"done"|"error"}
   const [eveningNotionState, setEveningNotionState] = useState("idle"); // "idle"|"sending"|"done"|"error"
   const [rhythmState, setRhythmState] = useState("idle"); // "idle"|"sending"|"done"|"error" — Щоденник жизненных ритмов
@@ -4559,11 +4560,6 @@ function App() {
           select: {
             name: "Задача"
           }
-        },
-        "Тег": {
-          select: {
-            name: "Ожидание"
-          }
         }
       };
       if (notionProjPageId) {
@@ -4575,11 +4571,21 @@ function App() {
       }
       const body = {
         parent: {
-          database_id: NOTION_PROJECTS_DB
+          type: "data_source_id",
+          data_source_id: NOTION_PROJECTS_DS
         },
         properties: props
       };
-      const res = await notionFetch("/pages", token, "POST", body);
+      let res = await notionFetch("/pages", token, "POST", body);
+      // Якщо data_source не прийнявся — один раз пробуємо класичний parent
+      if (!res.id && res.status === 400 && /data.?source|parent/i.test(res.message || "")) {
+        res = await notionFetch("/pages", token, "POST", {
+          ...body,
+          parent: {
+            database_id: NOTION_PROJECTS_DB
+          }
+        });
+      }
       if (res.id) {
         // Зберегти notionPageId в квесті
         upd(prev => {
@@ -4622,7 +4628,8 @@ function App() {
           ...p,
           [q.id]: "error"
         }));
-        toast_("Notion: " + (res.message || "помилка"), "#e05555");
+        console.warn("Notion sendQuest error:", res);
+        toast_("Notion: " + (res.status ? "[" + res.status + "] " : "") + (res.message || "помилка"), "#e05555");
       }
     } catch (e) {
       setNotionQSending(p => ({
@@ -4746,16 +4753,11 @@ function App() {
     if (!notionPageId || !token) return;
     try {
       const today = new Date().toISOString().slice(0, 10);
-      await notionFetch("/pages/" + notionPageId, token, "PATCH", {
+      const res = await notionFetch("/pages/" + notionPageId, token, "PATCH", {
         properties: {
           "Статус": {
             status: {
               name: "Готово"
-            }
-          },
-          "Тег": {
-            select: {
-              name: "Завершен"
             }
           },
           "Сроки": {
@@ -4770,6 +4772,9 @@ function App() {
           }
         }
       });
+      if (!res || res.object === "error") {
+        toast_("Notion: не вдалося закрити задачу" + (res?.message ? " (" + res.message + ")" : ""), "#e05555");
+      }
       // Галочка "Завершено?" — окремим запитом, щоб помилка в назві поля не зламала основне закриття
       const chk = await notionFetch("/pages/" + notionPageId, token, "PATCH", {
         properties: {
@@ -4781,24 +4786,24 @@ function App() {
       if (!chk || chk.object === "error") {
         toast_("Notion: не вдалося поставити галочку 'Завершено?'" + (chk?.message ? " (" + chk.message + ")" : ""), "#e05555");
       }
-    } catch {}
+    } catch (e) {
+      toast_("Notion: " + e.message, "#e05555");
+    }
   };
   // Оновити задачу в Notion коли переходить в "сьогодні"
   const markQuestActiveInNotion = async (notionPageId, token) => {
     if (!notionPageId || !token) return;
     try {
       const today = new Date().toISOString().slice(0, 10);
-      await notionFetch("/pages/" + notionPageId, token, "PATCH", {
+      const res = await notionFetch("/pages/" + notionPageId, token, "PATCH", {
         properties: {
           "Статус": {
             status: {
               name: "В работе"
             }
           },
-          "Тег": {
-            select: {
-              name: "Текущий"
-            }
+          "Начато?": {
+            checkbox: true
           },
           "Начало": {
             date: {
@@ -4807,30 +4812,18 @@ function App() {
           }
         }
       });
-    } catch {}
+      if (!res || res.object === "error") {
+        toast_("Notion: не вдалося позначити 'В работе'" + (res?.message ? " (" + res.message + ")" : ""), "#e05555");
+      }
+    } catch (e) {
+      toast_("Notion: " + e.message, "#e05555");
+    }
   };
   // Позначити задачу як "Перенесено" в Notion, з тостом якщо не вийшло
+  // Поле "Тег" (з варіантом "Перенесено") видалено з бази "Проекты" — аналога немає.
+  // Нічого не пишемо в Notion, щоб не було помилки; перенесення лишається тільки в Одіссеї.
   const markQuestCarriedInNotion = async (notionPageId, token) => {
-    if (!notionPageId || !token) return true;
-    try {
-      const res = await notionFetch("/pages/" + notionPageId, token, "PATCH", {
-        properties: {
-          "Тег": {
-            select: {
-              name: "Перенесено"
-            }
-          }
-        }
-      });
-      if (!res || res.object === "error") {
-        toast_("Notion: не вдалося позначити перенесення" + (res?.message ? " (" + res.message + ")" : ""), "#e05555");
-        return false;
-      }
-      return true;
-    } catch (e) {
-      toast_("Notion: не вдалося позначити перенесення", "#e05555");
-      return false;
-    }
+    return true;
   };
   const closeWeek = () => {
     const cw = g.currentWeek,
