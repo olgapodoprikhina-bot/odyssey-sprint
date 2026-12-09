@@ -3499,7 +3499,7 @@ function App() {
   const NOTION_LOG_DS = "199d84a0-4e58-4c03-96a4-77898cadd8b8";
   const NOTION_LOG_DB = "b38a1efae1474448a315dadc1bf2d33e";
   const NOTION_HABITS_DS = "34d9088a-29fc-444a-ac67-f6c8ae958b8a";
-  const NOTION_HABITS_DB = "81876393a97b4a78a3ff37e0c52fb286";
+  const NOTION_HABITS_DB = "df076d627d714c77827b11b43a1390ff";
   const normNid = x => String(x || "").replace(/-/g, "");
   const notionLocalDay = x => {
     if (!x) return "";
@@ -3528,6 +3528,7 @@ function App() {
   };
   const notionQueryAll = async (token, dsId, dbId, body) => {
     const paths = ["/data_sources/" + dsId + "/query", "/databases/" + dbId + "/query"];
+    notionLastErr.current = "";
     for (const path of paths) {
       const items = [];
       let cursor = null,
@@ -3539,7 +3540,7 @@ function App() {
           start_cursor: cursor
         } : body);
         if (!res || res.object === "error") {
-          notionLastErr.current = path + " → [" + (res?.status || "?") + " " + (res?.code || "") + "] " + (res?.message || "немає відповіді від /api/notion");
+          notionLastErr.current += (notionLastErr.current ? " | " : "") + path + " → [" + (res?.status || "?") + " " + (res?.code || "") + "] " + (res?.message || "немає відповіді від /api/notion");
           ok = false;
           break;
         }
