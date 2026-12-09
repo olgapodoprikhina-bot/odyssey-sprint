@@ -1844,6 +1844,8 @@ function App() {
   const [notionHabits, setNotionHabits] = useState(null); // список звичок з Notion Habits
   const [notionHabitsLoading, setNotionHabitsLoading] = useState(false);
   const notionSyncBusy = React.useRef(false);
+  const notionLastErr = React.useRef("");
+  const [notionHabitsErr, setNotionHabitsErr] = useState("");
   const [eveningNotionState, setEveningNotionState] = useState("idle"); // "idle"|"sending"|"done"|"error"
   const [rhythmState, setRhythmState] = useState("idle"); // "idle"|"sending"|"done"|"error" — Щоденник жизненных ритмов
   const [showTodoist, setShowTodoist] = useState(false);
@@ -3506,6 +3508,14 @@ function App() {
     if (isNaN(d)) return x.slice(0, 10);
     return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
   };
+  const FALLBACK_HABIT = {
+    id: "42bbf110359181858bb1c20c1b8f345c",
+    name: "Красивое начало дня"
+  };
+  const habitChoices = () => {
+    const l = notionHabits || [];
+    return l.some(h => h.id === FALLBACK_HABIT.id) ? l : [...l, FALLBACK_HABIT];
+  };
   const isoDaysAgo = n => new Date(Date.now() - n * 86400000).toISOString().slice(0, 10);
   const streakEnding = (set, end) => {
     let n = 0,
@@ -3529,6 +3539,7 @@ function App() {
           start_cursor: cursor
         } : body);
         if (!res || res.object === "error") {
+          notionLastErr.current = path + " → [" + (res?.status || "?") + " " + (res?.code || "") + "] " + (res?.message || "немає відповіді від /api/notion");
           ok = false;
           break;
         }
@@ -3582,14 +3593,20 @@ function App() {
   };
   const loadNotionHabits = async () => {
     const token = g.notion?.token || notionToken;
-    if (!token) return toast_("Спочатку підключи Notion", "#e05555");
+    if (!token) {
+      setNotionHabitsErr("токен Notion не заданий в Одіссеї (кнопка підключення Notion)");
+      setNotionHabits([]);
+      return;
+    }
+    setNotionHabitsErr("");
+    notionLastErr.current = "";
     setNotionHabitsLoading(true);
     try {
       const items = await notionQueryAll(token, NOTION_HABITS_DS, NOTION_HABITS_DB, {
         page_size: 100
       });
       if (!items) {
-        toast_("Notion: не вдалося завантажити звички", "#e05555");
+        setNotionHabitsErr(notionLastErr.current || "невідома помилка");
         setNotionHabits([]);
       } else {
         const todayIso = new Date().toISOString().slice(0, 10);
@@ -3602,7 +3619,7 @@ function App() {
         })));
       }
     } catch (e) {
-      toast_("Notion: " + e.message, "#e05555");
+      setNotionHabitsErr(e.message);
       setNotionHabits([]);
     }
     setNotionHabitsLoading(false);
@@ -3690,7 +3707,7 @@ function App() {
             }]
           }
         });
-        if (!items) throw new Error("не вдалося прочитати Log");
+        if (!items) throw new Error("не вдалося прочитати Log: " + notionLastErr.current);
         const days = new Set();
         items.forEach(pg => {
           const st = pg.properties?.["Date"]?.date?.start;
@@ -16632,17 +16649,19 @@ function App() {
           color: "#888",
           marginBottom: 6
         }
-      }, "Прикріпити до звички в Notion:"), notionHabitsLoading ? /*#__PURE__*/React.createElement("div", {
+      }, "Прикріпити до звички в Notion:"), notionHabitsErr && /*#__PURE__*/React.createElement("div", {
+        style: {
+          fontSize: 10,
+          color: "#e08a55",
+          marginBottom: 6,
+          wordBreak: "break-word"
+        }
+      }, "⚠ Notion: " + notionHabitsErr), notionHabitsLoading ? /*#__PURE__*/React.createElement("div", {
         style: {
           fontSize: 11,
           color: "#555"
         }
-      }, "Завантажую…") : (notionHabits || []).length === 0 ? /*#__PURE__*/React.createElement("div", {
-        style: {
-          fontSize: 11,
-          color: "#555"
-        }
-      }, "Звичок не знайдено") : (notionHabits || []).map(h => /*#__PURE__*/React.createElement("button", {
+      }, "Завантажую…") : habitChoices().map(h => /*#__PURE__*/React.createElement("button", {
         key: h.id,
         onClick: () => linkConstToHabit(c.id, h),
         style: {
