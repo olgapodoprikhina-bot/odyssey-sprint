@@ -1846,6 +1846,8 @@ function App() {
   const notionSyncBusy = React.useRef(false);
   const notionLastErr = React.useRef("");
   const [notionHabitsErr, setNotionHabitsErr] = useState("");
+  const [exportMsg, setExportMsg] = useState("");
+  const exportBusy = React.useRef(false);
   const [eveningNotionState, setEveningNotionState] = useState("idle"); // "idle"|"sending"|"done"|"error"
   const [rhythmState, setRhythmState] = useState("idle"); // "idle"|"sending"|"done"|"error" — Щоденник жизненных ритмов
   const [showTodoist, setShowTodoist] = useState(false);
@@ -3770,6 +3772,161 @@ function App() {
     }
     notionSyncBusy.current = false;
   };
+  // ── Експорт спринту в Notion «Одіссея · Дані»: односторонній, без дублів, без рефлексій ──
+  const EXP_T = {
+    spr: { name: "spr", ds: "431bf110-3591-817a-94e8-000b52d91fd5", db: "431bf110359181bcb5bee7327591e0e8" },
+    cat: { name: "cat", ds: "431bf110-3591-81a8-beca-000b13e4a3e5", db: "431bf110359181609cdae2173b3131cc" },
+    task: { name: "task", ds: "431bf110-3591-812c-9099-000b38a003c8", db: "431bf1103591816d8150ff0f24f68c5c" },
+    con: { name: "con", ds: "431bf110-3591-8150-88b0-000b57342967", db: "431bf110359181f5ba72cae00a6278f8" },
+    log: { name: "log", ds: "431bf110-3591-81f9-9729-000b19f6f8d5", db: "431bf11035918127a8c8f501cac610a7" }
+  };
+  const expText = (x, n) => String(x == null ? "" : x).slice(0, n || 1900);
+  const expP = {
+    title: x => ({ title: [{ text: { content: expText(x) || "—" } }] }),
+    text: x => ({ rich_text: expText(x) ? [{ text: { content: expText(x) } }] : [] }),
+    num: x => ({ number: typeof x === "number" && isFinite(x) ? x : null }),
+    sel: x => ({ select: x ? { name: String(x) } : null }),
+    date: x => ({ date: x ? { start: x } : null }),
+    chk: x => ({ checkbox: !!x }),
+    rel: ids => ({ relation: (ids || []).filter(Boolean).map(id => ({ id })) })
+  };
+  const expHash = s => {
+    let h = 5381;
+    for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0;
+    return String(h);
+  };
+  const expLoadKeys = async (token, t) => {
+    const items = await notionQueryAll(token, t.ds, t.db, { page_size: 100 });
+    if (items === null) throw new Error("не вдалося прочитати базу «" + t.name + "»: " + notionLastErr.current);
+    const m = {};
+    items.forEach(pg => {
+      const k = (pg.properties?.["Ключ"]?.rich_text || []).map(x => x.plain_text || "").join("");
+      if (k) m[k] = pg.id;
+    });
+    return m;
+  };
+  const exportSprintToNotion = async (manual, snap) => {
+    const src = snap || g;
+    const token = src.notion?.token || notionToken;
+    if (!token) {
+      if (manual) toast_("Спочатку підключи Notion", "#e05555");
+      return;
+    }
+    if (exportBusy.current) {
+      if (manual) toast_("Експорт уже триває", "#c8a840");
+      return;
+    }
+    exportBusy.current = true;
+    setExportMsg("⏳ Готую дані…");
+    try {
+      const today = new Date().toISOString().slice(0, 10);
+      const addD = (d, n) => new Date(new Date(d + "T00:00:00Z").getTime() + n * 86400000).toISOString().slice(0, 10);
+      const archive = src.archive || [];
+      const curNum = src.sprintNum || 1;
+      const curFinished = archive.some(a => a.sprintNum === curNum);
+      const gradeTxt = r => r ? ((r.pct != null ? r.pct + "%" : "") + (r.grade ? " (" + r.grade + ")" : "")).trim() : "";
+      const weeksTxt = wr => (wr || []).map((r, i) => gradeTxt(r) ? "Т" + (i + 1) + ": " + gradeTxt(r) : "").filter(Boolean).join("; ");
+      const keysTxt = gk => (gk || []).map((k, i) => k ? "Т" + (i + 1) + ": " + k : "").filter(Boolean).join("; ");
+      // 1) Спринти
+      const sprints = [];
+      archive.forEach(a => sprints.push({
+        num: a.sprintNum || 1, status: "Завершений", start: a.sprintStartDate || null,
+        mana: a.manaTotal, week: 3, weeks: weeksTxt(a.weekReflections), proj: a.projects, live: false
+      }));
+      if (src.sprintStarted) {
+        const live = { num: curNum, status: curFinished ? "Завершений" : "Поточний", start: src.sprintStartDate || null,
+          mana: src.mana, week: src.currentWeek || 1, weeks: weeksTxt(src.weekReflections), proj: src.projects, live: true };
+        const i = sprints.findIndex(s => s.num === curNum);
+        if (i >= 0) sprints[i] = { ...sprints[i], ...live, weeks: live.weeks || sprints[i].weeks };else sprints.push(live);
+      }
+      const recs = { spr: [], cat: [], task: [], con: [], log: [] };
+      sprints.forEach(s => {
+        const key = "S" + s.num;
+        s.key = key;
+        recs.spr.push({ key, props: {
+          "Назва": expP.title("Спринт #" + s.num), "Номер": expP.num(s.num), "Статус": expP.sel(s.status),
+          "Початок": expP.date(s.start), "Кінець": expP.date(s.start ? addD(s.start, 20) : null),
+          "Поточний тиждень": expP.num(s.week), "Мана": expP.num(s.mana), "Оцінки тижнів": expP.text(s.weeks)
+        } });
+        ["A", "B", "C", "D"].forEach(L => {
+          const p = (s.proj || {})[L];
+          if (!p) return;
+          const ms = s.live ? (p.weeks || []).map(w => w.milestone ? "Т" + w.num + ": " + w.milestone : "").filter(Boolean).join("\n") : "";
+          recs.cat.push({ key: key + "-" + L, sprintKey: key, props: {
+            "Назва": expP.title(L + " · " + (p.name || "")), "Літера": expP.sel(L), "Ціль": expP.text(p.goal),
+            "Віхи по тижнях": expP.text(ms), "Оцінки тижнів": expP.text(keysTxt(p.gradeKeys))
+          } });
+          if (s.live) (p.weeks || []).forEach(w => (w.quests || []).forEach((q, qi) => {
+            recs.task.push({ key: key + "-" + L + "-W" + w.num + "-" + (q.id != null ? q.id : "i" + qi), sprintKey: key, catKey: key + "-" + L, props: {
+              "Назва": expP.title(q.name), "Статус": expP.sel(q.done ? "Виконано" : "Не виконано"), "Літера": expP.sel(L),
+              "Тиждень": expP.num(w.num), "Віха": expP.chk(q.isMilestone), "Перенесено з": expP.text(q.carriedFrom || "")
+            } });
+          }));
+        });
+      });
+      // 2) Константи та їх виконання
+      const sprintOf = d => {
+        const s = sprints.find(x => x.start && d >= x.start && d <= addD(x.start, 20));
+        return s ? s.key : null;
+      };
+      (src.sprintConstants || []).forEach(c => {
+        const ck = "K" + c.id;
+        recs.con.push({ key: ck, props: {
+          "Назва": expP.title(c.name), "Активна": expP.chk(c.active), "Серія": expP.num(c.streak), "Усього разів": expP.num(c.count),
+          "Остання дата": expP.date(c.lastDate), "Ціль": expP.num(c.target), "Літера": expP.sel(c.projId), "Зона": expP.text(c.zone)
+        } });
+        [...new Set([...(c.history || []), ...(c.lastDate ? [c.lastDate] : [])])].sort().forEach(d => {
+          recs.log.push({ key: ck + "-" + d, conKey: ck, sprintKey: sprintOf(d), props: {
+            "Назва": expP.title(c.name + " · " + d), "Дата": expP.date(d)
+          } });
+        });
+      });
+      // 3) Запис у Notion з перевіркою ключів (без дублів) і пропуском незмінного
+      const total = recs.spr.length + recs.cat.length + recs.task.length + recs.con.length + recs.log.length;
+      let hashes = {};
+      try { hashes = JSON.parse(localStorage.getItem("odyssey_notion_export_hash") || "{}"); } catch (e) {}
+      const stats = { created: 0, updated: 0, skipped: 0 };
+      const ids = { spr: {}, cat: {}, con: {} };
+      let n = 0;
+      const run = async (tk, list, extra) => {
+        const t = EXP_T[tk];
+        const existing = await expLoadKeys(token, t);
+        for (const r of list) {
+          n++;
+          setExportMsg("⏳ Notion: " + n + " / " + total);
+          const props = { ...r.props, ...(extra ? extra(r) : {}) };
+          const h = expHash(JSON.stringify(props));
+          const hk = tk + ":" + r.key;
+          const id = existing[r.key];
+          if (id && hashes[hk] === h) { stats.skipped++; if (ids[tk]) ids[tk][r.key] = id; continue; }
+          const full = { ...props, "Ключ": expP.text(r.key), "Синхронізовано": expP.date(today) };
+          let res;
+          if (id) res = await notionFetch("/pages/" + id, token, "PATCH", { properties: full });else {
+            res = await notionFetch("/pages", token, "POST", { parent: { type: "data_source_id", data_source_id: t.ds }, properties: full });
+            if (!res?.id) res = await notionFetch("/pages", token, "POST", { parent: { database_id: t.db }, properties: full });
+          }
+          await new Promise(rs => setTimeout(rs, 340));
+          if (!res?.id) throw new Error("Notion відхилив запис «" + r.key + "»: " + (res?.message || res?.code || "немає відповіді"));
+          if (id) stats.updated++;else stats.created++;
+          hashes[hk] = h;
+          if (ids[tk]) ids[tk][r.key] = res.id;
+        }
+        try { localStorage.setItem("odyssey_notion_export_hash", JSON.stringify(hashes)); } catch (e) {}
+      };
+      await run("spr", recs.spr);
+      await run("cat", recs.cat, r => ({ "Спринт": expP.rel([ids.spr[r.sprintKey]]) }));
+      await run("task", recs.task, r => ({ "Спринт": expP.rel([ids.spr[r.sprintKey]]), "Категорія": expP.rel([ids.cat[r.catKey]]) }));
+      await run("con", recs.con);
+      await run("log", recs.log, r => ({ "Константа": expP.rel([ids.con[r.conKey]]), "Спринт": expP.rel([r.sprintKey ? ids.spr[r.sprintKey] : null]) }));
+      const msg = "✓ Notion: створено " + stats.created + ", оновлено " + stats.updated + ", без змін " + stats.skipped;
+      setExportMsg(msg);
+      toast_(msg, "#4ab870");
+    } catch (e) {
+      setExportMsg("⚠ " + e.message);
+      toast_("Експорт у Notion: " + e.message, "#e05555");
+    }
+    exportBusy.current = false;
+  };
   const doneSprintConst = id => {
     const today = new Date().toISOString().slice(0, 10);
     let hitTarget = false;
@@ -5268,6 +5425,10 @@ function App() {
 
   // ── FINISH SPRINT → NEW ──
   const startNewSprint = () => {
+    // Перед обнуленням — зберігаємо завершений спринт у Notion «Одіссея · Дані» (не блокує старт)
+    try {
+      exportSprintToNotion(false, g);
+    } catch (e) {}
     setShowFinishSprint(false);
     upd(prev => {
       // Автоматично переносимо квести з carryoverPool в тиждень 1 нового спринту
@@ -9463,6 +9624,23 @@ function App() {
       fontWeight: 600
     }
   }, notionSaving ? "⏳ Перевіряю..." : "🔗 Перевірити підключення"), /*#__PURE__*/React.createElement("button", {
+    onClick: () => exportSprintToNotion(true),
+    style: {
+      background: "rgba(74,184,112,0.1)",
+      border: "1px solid rgba(74,184,112,0.3)",
+      borderRadius: 9,
+      padding: "11px",
+      color: "#4ab870",
+      fontSize: 13,
+      fontWeight: 600
+    }
+  }, "📤 Зберегти спринт у Notion («Одіссея · Дані»)"), exportMsg && /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontSize: 12,
+      color: exportMsg.startsWith("⚠") ? "#e05555" : "#4ab870",
+      wordBreak: "break-word"
+    }
+  }, exportMsg), /*#__PURE__*/React.createElement("button", {
     onClick: () => {
       const token = (notionToken || g.notion?.token || "").trim();
       const dbId = (notionDbId || g.notion?.dbId || "").trim();
