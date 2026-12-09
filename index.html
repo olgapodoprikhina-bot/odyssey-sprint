@@ -1840,6 +1840,10 @@ function App() {
   const NOTION_PROJECTS_DB = "ae29886e09414372bd4217e0cfbc22d9";
   const NOTION_PROJECTS_DS = "d6493bee-c393-4f19-829d-5ae799c7b77d"; // data source бази "Проекты"
   const [notionQSending, setNotionQSending] = useState({}); // {questId: "sending"|"done"|"error"}
+  const [linkPickerFor, setLinkPickerFor] = useState(null); // id константи, для якої відкритий вибір звички Notion
+  const [notionHabits, setNotionHabits] = useState(null); // список звичок з Notion Habits
+  const [notionHabitsLoading, setNotionHabitsLoading] = useState(false);
+  const notionSyncBusy = React.useRef(false);
   const [eveningNotionState, setEveningNotionState] = useState("idle"); // "idle"|"sending"|"done"|"error"
   const [rhythmState, setRhythmState] = useState("idle"); // "idle"|"sending"|"done"|"error" — Щоденник жизненных ритмов
   const [showTodoist, setShowTodoist] = useState(false);
@@ -2620,6 +2624,29 @@ function App() {
     const t = setInterval(() => setNow(new Date()), 30000);
     return () => clearInterval(t);
   }, []);
+
+  // Синхронізація констант з Notion (Habits → Log): зараз, кожні 3 хв і при поверненні на вкладку
+  const linkedConstKey = (g.sprintConstants || []).filter(c => c.active && c.notionHabitId).map(c => c.notionHabitId).join(",");
+  useEffect(() => {
+    if (!loaded || !linkedConstKey) return;
+    if (!(g.notion?.token || notionToken)) return;
+    const run = () => {
+      try {
+        syncConstsFromNotion(false);
+      } catch (e) {}
+    };
+    const t = setTimeout(run, 2000);
+    const iv = setInterval(run, 3 * 60 * 1000);
+    const onVis = () => {
+      if (!document.hidden) run();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      clearTimeout(t);
+      clearInterval(iv);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, [loaded, linkedConstKey, g.notion?.token, notionToken]);
 
   // Ранкова перевірка нових задач Todoist — раз на день, навіть якщо вкладка
   // залишається відкритою і сторінка не перезавантажується (актуально для закріпленої вкладки)
@@ -3466,6 +3493,265 @@ function App() {
       toast_("📝 День " + pilotDay + "/3 записано", "#c8a840");
     }
   };
+  // ── Привʼязка констант до Notion Habits ─────────────────────────────────
+  const NOTION_LOG_DS = "199d84a0-4e58-4c03-96a4-77898cadd8b8";
+  const NOTION_LOG_DB = "b38a1efae1474448a315dadc1bf2d33e";
+  const NOTION_HABITS_DS = "34d9088a-29fc-444a-ac67-f6c8ae958b8a";
+  const NOTION_HABITS_DB = "81876393a97b4a78a3ff37e0c52fb286";
+  const normNid = x => String(x || "").replace(/-/g, "");
+  const notionLocalDay = x => {
+    if (!x) return "";
+    if (x.length <= 10) return x;
+    const d = new Date(x);
+    if (isNaN(d)) return x.slice(0, 10);
+    return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+  };
+  const isoDaysAgo = n => new Date(Date.now() - n * 86400000).toISOString().slice(0, 10);
+  const streakEnding = (set, end) => {
+    let n = 0,
+      d = new Date(end + "T00:00:00Z");
+    while (set.has(d.toISOString().slice(0, 10))) {
+      n++;
+      d = new Date(d.getTime() - 86400000);
+    }
+    return n;
+  };
+  const notionQueryAll = async (token, dsId, dbId, body) => {
+    const paths = ["/data_sources/" + dsId + "/query", "/databases/" + dbId + "/query"];
+    for (const path of paths) {
+      const items = [];
+      let cursor = null,
+        guard = 0,
+        ok = true;
+      do {
+        const res = await notionFetch(path, token, "POST", cursor ? {
+          ...body,
+          start_cursor: cursor
+        } : body);
+        if (!res || res.object === "error") {
+          ok = false;
+          break;
+        }
+        (res.results || []).forEach(x => items.push(x));
+        cursor = res.has_more ? res.next_cursor : null;
+        guard++;
+      } while (cursor && guard < 10);
+      if (ok) return items;
+    }
+    return null;
+  };
+  const createNotionLog = async (token, habitId, day) => {
+    const props = {
+      "Name": {
+        title: [{
+          text: {
+            content: "✅"
+          }
+        }]
+      },
+      "Date": {
+        date: {
+          start: day
+        }
+      },
+      "Habit": {
+        relation: [{
+          id: habitId
+        }]
+      },
+      "VmqV": {
+        checkbox: true
+      }
+    };
+    let res = await notionFetch("/pages", token, "POST", {
+      parent: {
+        type: "data_source_id",
+        data_source_id: NOTION_LOG_DS
+      },
+      properties: props
+    });
+    if (!res || res.object === "error") {
+      res = await notionFetch("/pages", token, "POST", {
+        parent: {
+          database_id: NOTION_LOG_DB
+        },
+        properties: props
+      });
+    }
+    return !!res && res.object !== "error";
+  };
+  const loadNotionHabits = async () => {
+    const token = g.notion?.token || notionToken;
+    if (!token) return toast_("Спочатку підключи Notion", "#e05555");
+    setNotionHabitsLoading(true);
+    try {
+      const items = await notionQueryAll(token, NOTION_HABITS_DS, NOTION_HABITS_DB, {
+        page_size: 100
+      });
+      if (!items) {
+        toast_("Notion: не вдалося завантажити звички", "#e05555");
+        setNotionHabits([]);
+      } else {
+        const todayIso = new Date().toISOString().slice(0, 10);
+        setNotionHabits(items.filter(pg => {
+          const ar = pg.properties?.["Archive date"]?.date?.start;
+          return !(ar && ar.slice(0, 10) <= todayIso);
+        }).map(pg => ({
+          id: normNid(pg.id),
+          name: (pg.properties?.["Name"]?.title || []).map(t => t.plain_text || "").join("").trim() || "Без назви"
+        })));
+      }
+    } catch (e) {
+      toast_("Notion: " + e.message, "#e05555");
+      setNotionHabits([]);
+    }
+    setNotionHabitsLoading(false);
+  };
+  const linkConstToHabit = (cid, habit) => {
+    upd(p => ({
+      ...p,
+      sprintConstants: (p.sprintConstants || []).map(c => c.id === cid ? {
+        ...c,
+        notionHabitId: habit ? habit.id : null,
+        notionHabitName: habit ? habit.name : null
+      } : c)
+    }));
+    setLinkPickerFor(null);
+    toast_(habit ? "🔗 Прикріплено до «" + habit.name + "»" : "Відкріплено від Notion", "#4a9bd4");
+  };
+  // Одіссея → Notion: одна відмітка (перевіряє, чи в Notion вже є запис за цей день)
+  const pushConstToNotion = async (cid, habitId, day) => {
+    const token = g.notion?.token || notionToken;
+    if (!token) return;
+    try {
+      const hid = normNid(habitId);
+      const items = await notionQueryAll(token, NOTION_LOG_DS, NOTION_LOG_DB, {
+        page_size: 20,
+        filter: {
+          and: [{
+            property: "Habit",
+            relation: {
+              contains: hid
+            }
+          }, {
+            property: "Date",
+            date: {
+              on_or_after: new Date(new Date(day + "T00:00:00Z").getTime() - 86400000).toISOString().slice(0, 10)
+            }
+          }]
+        }
+      });
+      if (items === null) throw new Error("Notion недоступний, спробую пізніше");
+      let ok = items.some(pg => notionLocalDay(pg.properties?.["Date"]?.date?.start) === day);
+      if (!ok) ok = await createNotionLog(token, hid, day);
+      if (ok) {
+        upd(p => ({
+          ...p,
+          sprintConstants: (p.sprintConstants || []).map(c => c.id === cid ? {
+            ...c,
+            notionPushed: [...new Set([...(c.notionPushed || []), day])].slice(-60)
+          } : c)
+        }));
+        toast_("📤 Відмітку записано в Notion", "#4a9bd4");
+      } else {
+        toast_("Notion: не вдалося записати, спробую пізніше", "#e05555");
+      }
+    } catch (e) {
+      toast_("Notion: " + e.message, "#e05555");
+    }
+  };
+  // Notion ⇄ Одіссея: підтягує відмітки з Notion і дописує в Notion те, чого там ще нема
+  const syncConstsFromNotion = async manual => {
+    const token = g.notion?.token || notionToken;
+    const linked = (g.sprintConstants || []).filter(c => c.active && c.notionHabitId);
+    if (!token || linked.length === 0) {
+      if (manual) toast_("Немає прикріплених констант або Notion не підключено", "#e05555");
+      return;
+    }
+    if (notionSyncBusy.current) return;
+    notionSyncBusy.current = true;
+    try {
+      const since = isoDaysAgo(21);
+      const logsByHabit = {};
+      for (const hid of [...new Set(linked.map(c => normNid(c.notionHabitId)))]) {
+        const items = await notionQueryAll(token, NOTION_LOG_DS, NOTION_LOG_DB, {
+          page_size: 100,
+          filter: {
+            and: [{
+              property: "Habit",
+              relation: {
+                contains: hid
+              }
+            }, {
+              property: "Date",
+              date: {
+                on_or_after: since
+              }
+            }]
+          }
+        });
+        if (!items) throw new Error("не вдалося прочитати Log");
+        const days = new Set();
+        items.forEach(pg => {
+          const st = pg.properties?.["Date"]?.date?.start;
+          if (st) days.add(notionLocalDay(st));
+        });
+        logsByHabit[hid] = days;
+      }
+      const hasDay = (c, d) => (c.history || []).includes(d) || c.lastDate === d;
+      // 1) Одіссея → Notion: дні, відмічені тут, але яких нема в Notion і які ми ще не відправляли
+      const pushed = {};
+      for (const c of linked) {
+        const hid = normNid(c.notionHabitId),
+          nd = logsByHabit[hid],
+          known = new Set(c.notionPushed || []);
+        const local = [...new Set([...(c.history || []), ...(c.lastDate ? [c.lastDate] : [])])].filter(d => d >= since);
+        for (const d of local) {
+          if (nd.has(d) || known.has(d)) continue;
+          if (await createNotionLog(token, hid, d)) {
+            nd.add(d);
+            (pushed[c.id] = pushed[c.id] || []).push(d);
+          }
+        }
+      }
+      // 2) Notion → Одіссея
+      let addedTotal = 0;
+      linked.forEach(c => {
+        addedTotal += [...logsByHabit[normNid(c.notionHabitId)]].filter(d => !hasDay(c, d)).length;
+      });
+      upd(p => ({
+        ...p,
+        sprintConstants: (p.sprintConstants || []).map(c => {
+          if (!c.active || !c.notionHabitId) return c;
+          const nd = logsByHabit[normNid(c.notionHabitId)];
+          if (!nd) return c;
+          const seen = [...new Set([...(c.notionPushed || []), ...nd, ...(pushed[c.id] || [])])].sort().slice(-60);
+          const newDays = [...nd].filter(d => !hasDay(c, d));
+          if (newDays.length === 0) return {
+            ...c,
+            notionPushed: seen
+          };
+          const history = [...new Set([...(c.history || []), ...newDays])].sort().slice(-60);
+          const lastDate = [c.lastDate, ...newDays].filter(Boolean).sort().pop();
+          const set = new Set([...history, ...(c.lastDate ? [c.lastDate] : [])]);
+          const run = streakEnding(set, lastDate);
+          return {
+            ...c,
+            history,
+            lastDate,
+            count: (c.count || 0) + newDays.length,
+            streak: lastDate === c.lastDate ? Math.max(c.streak || 0, run) : run,
+            notionPushed: seen
+          };
+        })
+      }));
+      const pushedN = Object.values(pushed).reduce((a, b) => a + b.length, 0);
+      if (addedTotal > 0) toast_("🔄 З Notion підтягнуто відміток: " + addedTotal, "#4a9bd4");else if (pushedN > 0) toast_("📤 У Notion дописано відміток: " + pushedN, "#4a9bd4");else if (manual) toast_("✓ Усе синхронізовано", "#4ab870");
+    } catch (e) {
+      if (manual) toast_("Notion: " + e.message, "#e05555");
+    }
+    notionSyncBusy.current = false;
+  };
   const doneSprintConst = id => {
     const today = new Date().toISOString().slice(0, 10);
     let hitTarget = false;
@@ -3487,6 +3773,7 @@ function App() {
     }));
     toast_(hitTarget ? "🎉 Ціль досягнута!" : "🔁 +1 виконання", "#c8a840");
     const c = (g.sprintConstants || []).find(x => x.id === id);
+    if (c?.notionHabitId) pushConstToNotion(c.id, c.notionHabitId, today);
     if (c?.brochPlan) maybeOpenPilot({
       type: "const",
       id
@@ -16228,7 +16515,13 @@ function App() {
           fontWeight: 600,
           color: "#f0ece4"
         }
-      }, c.name), isCourse ? /*#__PURE__*/React.createElement("div", {
+      }, c.name), c.notionHabitId && /*#__PURE__*/React.createElement("div", {
+        style: {
+          fontSize: 10,
+          color: "#4a9bd4",
+          marginTop: 1
+        }
+      }, "🔗 Notion · " + (c.notionHabitName || "прикріплено")), isCourse ? /*#__PURE__*/React.createElement("div", {
         style: {
           marginTop: 4
         }
@@ -16284,7 +16577,23 @@ function App() {
           whiteSpace: "pre-wrap",
           lineHeight: 1.5
         }
-      }, "📋 ", c.brochPlan.anchor || c.brochPlan.duration || "брочинання"))), c.brochPlan && /*#__PURE__*/React.createElement("button", {
+      }, "📋 ", c.brochPlan.anchor || c.brochPlan.duration || "брочинання"))), /*#__PURE__*/React.createElement("button", {
+        onClick: () => {
+          setLinkPickerFor(linkPickerFor === c.id ? null : c.id);
+          if (!notionHabits) loadNotionHabits();
+        },
+        title: "Прикріпити до звички в Notion",
+        style: {
+          flexShrink: 0,
+          fontSize: 12,
+          background: c.notionHabitId ? "rgba(74,155,212,0.15)" : "transparent",
+          border: "1px solid " + (c.notionHabitId ? "rgba(74,155,212,0.5)" : "#252a35"),
+          borderRadius: 8,
+          padding: "5px 7px",
+          color: "#4a9bd4",
+          cursor: "pointer"
+        }
+      }, "🔗"), c.brochPlan && /*#__PURE__*/React.createElement("button", {
         onClick: () => openBrochModal({
           type: "editConst",
           id: c.id
@@ -16311,7 +16620,73 @@ function App() {
           padding: "3px 8px",
           cursor: "pointer"
         }
-      }, "✕")));
+      }, "✕")), linkPickerFor === c.id && /*#__PURE__*/React.createElement("div", {
+        style: {
+          marginTop: 10,
+          paddingTop: 10,
+          borderTop: "1px solid #252a35"
+        }
+      }, /*#__PURE__*/React.createElement("div", {
+        style: {
+          fontSize: 10,
+          color: "#888",
+          marginBottom: 6
+        }
+      }, "Прикріпити до звички в Notion:"), notionHabitsLoading ? /*#__PURE__*/React.createElement("div", {
+        style: {
+          fontSize: 11,
+          color: "#555"
+        }
+      }, "Завантажую…") : (notionHabits || []).length === 0 ? /*#__PURE__*/React.createElement("div", {
+        style: {
+          fontSize: 11,
+          color: "#555"
+        }
+      }, "Звичок не знайдено") : (notionHabits || []).map(h => /*#__PURE__*/React.createElement("button", {
+        key: h.id,
+        onClick: () => linkConstToHabit(c.id, h),
+        style: {
+          display: "block",
+          width: "100%",
+          textAlign: "left",
+          fontSize: 12,
+          marginBottom: 4,
+          padding: "7px 10px",
+          borderRadius: 8,
+          cursor: "pointer",
+          color: "#f0ece4",
+          background: normNid(c.notionHabitId) === h.id ? "rgba(74,155,212,0.2)" : "rgba(255,255,255,0.03)",
+          border: "1px solid " + (normNid(c.notionHabitId) === h.id ? "rgba(74,155,212,0.6)" : "#252a35")
+        }
+      }, (normNid(c.notionHabitId) === h.id ? "✓ " : "") + h.name)), c.notionHabitId && /*#__PURE__*/React.createElement("div", {
+        style: {
+          display: "flex",
+          gap: 6,
+          marginTop: 6
+        }
+      }, /*#__PURE__*/React.createElement("button", {
+        onClick: () => syncConstsFromNotion(true),
+        style: {
+          fontSize: 11,
+          padding: "5px 10px",
+          borderRadius: 8,
+          cursor: "pointer",
+          color: "#4a9bd4",
+          background: "transparent",
+          border: "1px solid rgba(74,155,212,0.4)"
+        }
+      }, "🔄 Синхронізувати зараз"), /*#__PURE__*/React.createElement("button", {
+        onClick: () => linkConstToHabit(c.id, null),
+        style: {
+          fontSize: 11,
+          padding: "5px 10px",
+          borderRadius: 8,
+          cursor: "pointer",
+          color: "#888",
+          background: "transparent",
+          border: "1px solid #252a35"
+        }
+      }, "Відкріпити"))));
     }), closed.length > 0 && /*#__PURE__*/React.createElement("div", {
       style: {
         fontSize: 11,
