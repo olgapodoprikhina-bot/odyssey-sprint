@@ -3805,16 +3805,50 @@ function App() {
     });
     return m;
   };
+  // Лінія переносу завдання між тижнями: застосунок при закритті тижня КОПІЮЄ невиконане завдання
+  // в наступний тиждень з новим id і міткою carriedFrom "W<n>", а оригінал лишає в старому тижні.
+  // Тут копії зв'язуються з оригіналом (той самий проєкт, та сама назва, попередній тиждень) в одне завдання.
+  const normN = x => String(x || "").trim().toLowerCase().replace(/\s+/g, " ");
+  const buildChains = weeks => {
+    const chains = [];
+    let prevEnds = [];
+    (weeks || []).forEach((w, wi) => {
+      const wn = w.num != null ? w.num : wi + 1;
+      const ends = [];
+      const used = new Set();
+      (w.quests || []).forEach((q, qi) => {
+        const cf = q.carriedFrom ? String(q.carriedFrom) : "";
+        let ch = null;
+        if (!q.isMilestone && /^W\d+$/.test(cf)) {
+          ch = prevEnds.find(c => !used.has(c) && normN(c.last.name) === normN(q.name)) || null;
+          if (ch) {
+            used.add(ch);
+            ch.last = q;
+            ch.lastWeek = wn;
+            ch.weeks.push(wn);
+          }
+        }
+        if (!ch) {
+          const from = /^W\d+$/.test(cf) ? parseInt(cf.slice(1), 10) : null;
+          ch = { root: q, rootIdx: qi, rootWeek: wn, last: q, lastWeek: wn, weeks: from && from < wn ? [from, wn] : [wn], sprintFrom: /^S\d+$/.test(cf) ? cf : "" };
+          chains.push(ch);
+        }
+        ends.push(ch);
+      });
+      prevEnds = ends;
+    });
+    return chains;
+  };
   const exportSprintToNotion = async (manual, snap) => {
     const src = snap || g;
     const token = src.notion?.token || notionToken;
     if (!token) {
       if (manual) toast_("Спочатку підключи Notion", "#e05555");
-      return;
+      return { ok: false, error: "Notion не підключено (немає токена)" };
     }
     if (exportBusy.current) {
       if (manual) toast_("Експорт уже триває", "#c8a840");
-      return;
+      return { ok: false, error: "експорт уже триває" };
     }
     exportBusy.current = true;
     setExportMsg("⏳ Готую дані…");
@@ -3856,12 +3890,20 @@ function App() {
             "Назва": expP.title(L + " · " + (p.name || "")), "Літера": expP.sel(L), "Ціль": expP.text(p.goal),
             "Віхи по тижнях": expP.text(ms), "Оцінки тижнів": expP.text(keysTxt(p.gradeKeys))
           } });
-          if (s.live) (p.weeks || []).forEach(w => (w.quests || []).forEach((q, qi) => {
-            recs.task.push({ key: key + "-" + L + "-W" + w.num + "-" + (q.id != null ? q.id : "i" + qi), sprintKey: key, catKey: key + "-" + L, props: {
-              "Назва": expP.title(q.name), "Статус": expP.sel(q.done ? "Виконано" : "Не виконано"), "Літера": expP.sel(L),
-              "Тиждень": expP.num(w.num), "Віха": expP.chk(q.isMilestone), "Перенесено з": expP.text(q.carriedFrom || "")
-            } });
-          }));
+          if (s.live) buildChains(p.weeks).forEach(ch => {
+            const rid = ch.root.id != null ? String(ch.root.id) : "x" + ch.rootWeek + "_" + ch.rootIdx;
+            const hist = ch.weeks.length > 1 ? ch.weeks.map(x => "Т" + x).join(" → ") : "";
+            recs.task.push({
+              key: key + "-" + L + "-T" + rid,
+              legacyKey: key + "-" + L + "-W" + ch.rootWeek + "-" + rid,
+              sprintKey: key, catKey: key + "-" + L, props: {
+                "Назва": expP.title(ch.last.name), "Статус": expP.sel(ch.last.done ? "Виконано" : "Не виконано"), "Літера": expP.sel(L),
+                "Тиждень": expP.num(ch.lastWeek), "Віха": expP.chk(ch.last.isMilestone),
+                "Перенесено з": expP.text(ch.sprintFrom ? "Спринт #" + ch.sprintFrom.slice(1) : ""),
+                "Початковий тиждень": expP.num(ch.weeks[0]), "Кількість перенесень": expP.num(ch.weeks.length - 1),
+                "Історія перенесень": expP.text(hist)
+              } });
+          });
         });
       });
       // 2) Константи та їх виконання
@@ -3885,10 +3927,10 @@ function App() {
       const total = recs.spr.length + recs.cat.length + recs.task.length + recs.con.length + recs.log.length;
       let hashes = {};
       try { hashes = JSON.parse(localStorage.getItem("odyssey_notion_export_hash") || "{}"); } catch (e) {}
-      const stats = { created: 0, updated: 0, skipped: 0 };
+      const stats = { created: 0, updated: 0, skipped: 0, removed: 0 };
       const ids = { spr: {}, cat: {}, con: {} };
       let n = 0;
-      const run = async (tk, list, extra) => {
+      const run = async (tk, list, extra, pruneFn) => {
         const t = EXP_T[tk];
         const existing = await expLoadKeys(token, t);
         for (const r of list) {
@@ -3897,7 +3939,13 @@ function App() {
           const props = { ...r.props, ...(extra ? extra(r) : {}) };
           const h = expHash(JSON.stringify(props));
           const hk = tk + ":" + r.key;
-          const id = existing[r.key];
+          let id = existing[r.key];
+          if (!id && r.legacyKey && existing[r.legacyKey]) {
+            // сторінка з першого експорту (ключ зі старого формату) — перевикористовуємо, не створюємо дубль
+            id = existing[r.legacyKey];
+            existing[r.key] = id;
+            delete existing[r.legacyKey];
+          }
           if (id && hashes[hk] === h) { stats.skipped++; if (ids[tk]) ids[tk][r.key] = id; continue; }
           const full = { ...props, "Ключ": expP.text(r.key), "Синхронізовано": expP.date(today) };
           let res;
@@ -3911,21 +3959,40 @@ function App() {
           hashes[hk] = h;
           if (ids[tk]) ids[tk][r.key] = res.id;
         }
+        if (pruneFn) {
+          // прибираємо зайві записи ПОТОЧНОГО спринту, яких уже немає в даних Одіссеї (у кошик Notion, відновлюється 30 днів)
+          const keep = new Set(list.map(r => r.key));
+          for (const k of Object.keys(existing)) {
+            if (!pruneFn(k) || keep.has(k)) continue;
+            let rm = await notionFetch("/pages/" + existing[k], token, "PATCH", { in_trash: true });
+            if (!rm || rm.object === "error") rm = await notionFetch("/pages/" + existing[k], token, "PATCH", { archived: true });
+            await new Promise(rs => setTimeout(rs, 340));
+            if (rm && rm.object !== "error") {
+              stats.removed++;
+              delete hashes[tk + ":" + k];
+            }
+          }
+        }
         try { localStorage.setItem("odyssey_notion_export_hash", JSON.stringify(hashes)); } catch (e) {}
       };
       await run("spr", recs.spr);
       await run("cat", recs.cat, r => ({ "Спринт": expP.rel([ids.spr[r.sprintKey]]) }));
-      await run("task", recs.task, r => ({ "Спринт": expP.rel([ids.spr[r.sprintKey]]), "Категорія": expP.rel([ids.cat[r.catKey]]) }));
+      // чистка лише для спринту, що зараз іде в застосунку (префікс "S<n>-"); завершені спринти не чіпаємо; порожній знімок не чистить нічого
+      const livePrefix = src.sprintStarted && recs.task.length > 0 ? "S" + curNum + "-" : null;
+      await run("task", recs.task, r => ({ "Спринт": expP.rel([ids.spr[r.sprintKey]]), "Категорія": expP.rel([ids.cat[r.catKey]]) }), livePrefix ? k => k.startsWith(livePrefix) : null);
       await run("con", recs.con);
       await run("log", recs.log, r => ({ "Константа": expP.rel([ids.con[r.conKey]]), "Спринт": expP.rel([r.sprintKey ? ids.spr[r.sprintKey] : null]) }));
-      const msg = "✓ Notion: створено " + stats.created + ", оновлено " + stats.updated + ", без змін " + stats.skipped;
+      const msg = "✓ Notion: створено " + stats.created + ", оновлено " + stats.updated + ", прибрано зайвих " + stats.removed + ", без змін " + stats.skipped;
       setExportMsg(msg);
       toast_(msg, "#4ab870");
+      exportBusy.current = false;
+      return { ok: true, stats };
     } catch (e) {
       setExportMsg("⚠ " + e.message);
       toast_("Експорт у Notion: " + e.message, "#e05555");
+      exportBusy.current = false;
+      return { ok: false, error: e.message };
     }
-    exportBusy.current = false;
   };
   const doneSprintConst = id => {
     const today = new Date().toISOString().slice(0, 10);
@@ -5424,11 +5491,22 @@ function App() {
   };
 
   // ── FINISH SPRINT → NEW ──
-  const startNewSprint = () => {
-    // Перед обнуленням — зберігаємо завершений спринт у Notion «Одіссея · Дані» (не блокує старт)
+  const startNewSprint = async () => {
+    // Перед обнуленням чекаємо, поки завершений спринт збережеться в Notion «Одіссея · Дані»
+    if (exportBusy.current) {
+      toast_("Зачекай: триває збереження в Notion", "#c8a840");
+      return;
+    }
+    toast_("⏳ Зберігаю спринт у Notion… не закривай вкладку", "#4a9bd4");
+    let exp;
     try {
-      exportSprintToNotion(false, g);
-    } catch (e) {}
+      exp = await exportSprintToNotion(false, g);
+    } catch (e) {
+      exp = { ok: false, error: e.message };
+    }
+    if (!exp || !exp.ok) {
+      if (!window.confirm("Не вдалося зберегти спринт у Notion:\n" + (exp && exp.error || "невідома помилка") + "\n\nВсе одно розпочати новий спринт? Завдання цього спринту зникнуть з Одіссеї.")) return;
+    }
     setShowFinishSprint(false);
     upd(prev => {
       // Автоматично переносимо квести з carryoverPool в тиждень 1 нового спринту
