@@ -2581,9 +2581,9 @@ function App() {
       return next;
     });
   }, [save]);
-  const activeHabits = HABITS.filter(h => (g.activeHabits || HABITS.map(x => x.id)).includes(h.id));
+  const activeHabits = HABITS.filter(h => (g.activeHabits || []).includes(h.id));
   const toggleActiveHabit = hid => {
-    const cur = g.activeHabits || HABITS.map(x => x.id);
+    const cur = g.activeHabits || [];
     const next = cur.includes(hid) ? cur.filter(x => x !== hid) : [...cur, hid];
     upd(p => ({
       ...p,
@@ -11568,7 +11568,7 @@ function App() {
         opacity: sp >= mx ? 0.4 : 1
       }
     }, btn.label)))));
-  })(), /*#__PURE__*/React.createElement("div", {
+  })(), activeHabits.length > 0 && /*#__PURE__*/React.createElement("div", {
     style: {
       background: "#161921",
       border: "1px solid #252a35",
@@ -13718,7 +13718,7 @@ function App() {
     const proj = g.projects[p.id];
     return /*#__PURE__*/React.createElement("div", {
       key: p.id
-    }, sprintTab === "A" && /*#__PURE__*/React.createElement("div", {
+    }, sprintTab === "A" && activeHabits.length > 0 && /*#__PURE__*/React.createElement("div", {
       style: {
         background: "#111",
         border: "1px solid #1e2028",
@@ -15639,7 +15639,7 @@ function App() {
       color: "#444",
       textAlign: "center"
     }
-  }, "— пули задач —"), /*#__PURE__*/React.createElement("div", {
+  }, "— пули задач —"), activeHabits.length > 0 && /*#__PURE__*/React.createElement("div", {
     style: {
       background: "#161921",
       border: "1px solid #252a35",
