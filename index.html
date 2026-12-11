@@ -4428,7 +4428,7 @@ function App() {
   };
   const syncInbox = async (inboxProjId, tokenOverride) => {
     const token = tokenOverride || g.todoist?.token || tdToken;
-    const pid = inboxProjId || g.todoist?.projects?.inbox || tdProjects.inbox;
+    const pid = inboxProjId || g.todoist?.projects?.inbox || tdProjects.inbox || g.todoist?.projects?.D || tdProjects.D;
     if (!token || !pid) return;
     try {
       const res = await tdFetch("/tasks?project_id=" + pid, token, "GET");
@@ -14034,7 +14034,7 @@ function App() {
         style: {
           marginTop: 8
         }
-      }, p.id === "D" && g.todoist?.projects?.inbox && isCur && /*#__PURE__*/React.createElement("button", {
+      }, p.id === "D" && (g.todoist?.projects?.inbox || g.todoist?.projects?.D) && isCur && /*#__PURE__*/React.createElement("button", {
         onClick: () => syncInbox(),
         disabled: tdSyncing,
         style: {
@@ -15957,7 +15957,7 @@ function App() {
         padding: "12px 0",
         fontSize: 12
       }
-    }, p.id === "D" ? "Inbox порожній" : "Всі задачі тижня вже додані або виконані"), renderPool(), p.id === "D" && g.todoist?.projects?.inbox && /*#__PURE__*/React.createElement("button", {
+    }, p.id === "D" ? "Inbox порожній" : "Всі задачі тижня вже додані або виконані"), renderPool(), p.id === "D" && (g.todoist?.projects?.inbox || g.todoist?.projects?.D) && /*#__PURE__*/React.createElement("button", {
       onClick: () => syncInbox(),
       disabled: tdSyncing,
       style: {
