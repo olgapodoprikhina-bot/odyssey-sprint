@@ -41,7 +41,7 @@ module.exports = async (req, res) => {
       headers: {
         Authorization: "Bearer " + token,
         "Content-Type": "application/json",
-        "Notion-Version": "2022-06-28",
+       "Notion-Version": notionPath.indexOf("/data_sources") > -1 ? "2025-09-03" : "2022-06-28",
         ...(bodyStr ? { "Content-Length": Buffer.byteLength(bodyStr) } : {}),
       },
     };
