@@ -386,7 +386,7 @@ async function upload(json, token){
   }
   if (id) {
     const r = await fetch("https://www.googleapis.com/upload/drive/v3/files/" + id + "?uploadType=media", {
-      method: "PATCH", headers: { ...auth, "Content-Type": "application/json" }, body: json, keepalive: true });
+      method: "PATCH", headers: { ...auth, "Content-Type": "application/json" }, body: json, keepalive: json.length < 20000});
     chk(r);
     if (r.ok) { localStorage.setItem(FILE_KEY, id); return; }
     if (r.status !== 404) throw new Error("upload " + r.status);
@@ -397,7 +397,7 @@ async function upload(json, token){
     JSON.stringify({ name: FILE_NAME, mimeType: "application/json" }) +
     "\r\n--" + b + "\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n" + json + "\r\n--" + b + "--";
   const r = await fetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id", {
-    method: "POST", headers: { ...auth, "Content-Type": "multipart/related; boundary=" + b }, body, keepalive: true });
+    method: "POST", headers: { ...auth, "Content-Type": "multipart/related; boundary=" + b }, body, keepalive: json.length < 20000 });
   chk(r);
   if (!r.ok) throw new Error("create " + r.status);
   const j = await r.json();
